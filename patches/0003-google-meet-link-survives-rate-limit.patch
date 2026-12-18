@@ -1,0 +1,64 @@
+diff --git a/packages/app-store/googlecalendar/lib/CalendarService.ts b/packages/app-store/googlecalendar/lib/CalendarService.ts
+index 1aa622d..06e0f40 100644
+--- a/packages/app-store/googlecalendar/lib/CalendarService.ts
++++ b/packages/app-store/googlecalendar/lib/CalendarService.ts
+@@ -296,26 +296,53 @@ class GoogleCalendarService implements Calendar {
+       }
+ 
+       if (event && event.id && event.hangoutLink) {
+-        await calendar.events.patch({
+-          // Update the same event but this time we know the hangout link
++        // levloc: the event (and its Meet link) already exists at this point; this patch only
++        // writes the link into the description/location. Google sometimes answers it with
++        // 403/429 rateLimitExceeded, and throwing here used to discard the created event, so the
++        // booking was saved with no Meet link. Retry with backoff, then keep the event regardless.
++        const hangoutLink = event.hangoutLink;
++        const patchRequest = {
+           calendarId: selectedCalendar,
+-          eventId: event.id || "",
++          eventId: event.id,
+           requestBody: {
+             description: getRichDescription({
+               ...calEvent,
+-              additionalInformation: { hangoutLink: event.hangoutLink },
++              additionalInformation: { hangoutLink },
+             }),
+             location: getLocation({
+               videoCallData: calEvent.videoCallData,
+               additionalInformation: {
+                 ...calEvent.additionalInformation,
+-                hangoutLink: event.hangoutLink,
++                hangoutLink,
+               },
+               location: calEvent.location,
+               uid: calEvent.uid,
+             }),
+           },
+-        });
++        };
++        const backoffMs = [1000, 3000, 8000];
++        for (let attempt = 0; ; attempt++) {
++          try {
++            await calendar.events.patch(patchRequest);
++            break;
++          } catch (patchError) {
++            const status = (patchError as { response?: { status?: number } })?.response?.status;
++            const retryable = status === 403 || status === 429 || (status !== undefined && status >= 500);
++            if (retryable && attempt < backoffMs.length) {
++              this.log.warn(
++                `Patching hangout link into google event failed (status ${status}), retrying`,
++                safeStringify({ attempt: attempt + 1, selectedCalendar, credentialId })
++              );
++              await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
++              continue;
++            }
++            this.log.error(
++              "Could not patch hangout link into google event description; keeping the created event",
++              safeStringify({ status, selectedCalendar, credentialId, eventId: event.id })
++            );
++            break;
++          }
++        }
+       }
+ 
+       return {
