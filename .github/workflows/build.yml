@@ -125,7 +125,8 @@ jobs:
             packages/lib/server/places \
             packages/features/bookings/lib/getBookingResponsesSchema.test.ts \
             apps/web/modules/form-builder/components/BusinessPlaceInput.test.tsx \
-            apps/web/modules/event-types/components/tabs/advanced/FormBuilder.test.tsx
+            apps/web/modules/event-types/components/tabs/advanced/FormBuilder.test.tsx \
+            packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.test.ts
           cd "$GITHUB_WORKSPACE"
           rm -rf "$RUNNER_TEMP/src-test"
 

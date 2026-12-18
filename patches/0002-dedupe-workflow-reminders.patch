@@ -1,0 +1,210 @@
+diff --git a/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.test.ts b/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.test.ts
+new file mode 100644
+index 0000000..d4abeab
+--- /dev/null
++++ b/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.test.ts
+@@ -0,0 +1,65 @@
++import { describe, expect, it } from "vitest";
++
++import type { Workflow, WorkflowStep } from "../types";
++import { dedupeWorkflowSteps } from "./dedupeWorkflowSteps";
++
++const step = (id: number, overrides: Partial<WorkflowStep> = {}): WorkflowStep => ({
++  id,
++  action: "EMAIL_ATTENDEE",
++  sendTo: null,
++  template: "REMINDER",
++  reminderBody: null,
++  emailSubject: null,
++  sender: "Leverage Local",
++  includeCalendarEvent: false,
++  numberVerificationPending: false,
++  numberRequired: false,
++  verifiedAt: new Date(),
++  ...overrides,
++} as WorkflowStep);
++
++const workflow = (id: number, steps: WorkflowStep[], overrides: Partial<Workflow> = {}): Workflow => ({
++  id,
++  name: `wf${id}`,
++  trigger: "BEFORE_EVENT",
++  time: 1,
++  timeUnit: "HOUR",
++  userId: null,
++  teamId: null,
++  steps,
++  ...overrides,
++} as Workflow);
++
++const stepIds = (wfs: Workflow[]) => wfs.flatMap((w) => w.steps.map((s) => s.id));
++
++describe("dedupeWorkflowSteps", () => {
++  it("drops an identical step coming from a second workflow (team + personal copy)", () => {
++    const result = dedupeWorkflowSteps([
++      workflow(4, [step(4)], { teamId: 1 }),
++      workflow(10, [step(10)], { userId: 2 }),
++    ]);
++    expect(stepIds(result)).toEqual([4]);
++  });
++
++  it("keeps steps that differ in timing", () => {
++    const result = dedupeWorkflowSteps([
++      workflow(4, [step(4)]),
++      workflow(10, [step(10)], { time: 24 }),
++    ]);
++    expect(stepIds(result)).toEqual([4, 10]);
++  });
++
++  it("keeps steps that differ in action or content", () => {
++    const result = dedupeWorkflowSteps([
++      workflow(1, [step(1), step(2, { action: "EMAIL_HOST" })]),
++      workflow(2, [step(3, { reminderBody: "custom" }), step(4, { template: "CUSTOM" })]),
++    ]);
++    expect(stepIds(result)).toEqual([1, 2, 3, 4]);
++  });
++
++  it("does not mutate the input", () => {
++    const input = [workflow(1, [step(1)]), workflow(2, [step(2)])];
++    dedupeWorkflowSteps(input);
++    expect(stepIds(input)).toEqual([1, 2]);
++  });
++});
+diff --git a/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.ts b/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.ts
+new file mode 100644
+index 0000000..56187e8
+--- /dev/null
++++ b/packages/features/ee/workflows/lib/reminders/dedupeWorkflowSteps.ts
+@@ -0,0 +1,34 @@
++import type { Workflow, WorkflowStep } from "../types";
++
++/**
++ * levloc: several workflows can apply to the same booking at once (e.g. a team workflow that is
++ * active on all team events PLUS the host's personal workflow that is active on all of their
++ * events). When they contain the same step (same trigger, timing, action, recipient and content)
++ * the attendee would get the identical message twice. Keep only the first copy of each such step.
++ */
++const workflowStepFingerprint = (workflow: Workflow, step: WorkflowStep) =>
++  JSON.stringify([
++    workflow.trigger,
++    workflow.time ?? null,
++    workflow.timeUnit ?? null,
++    step.action,
++    step.template,
++    step.sendTo ?? null,
++    (step.emailSubject ?? "").trim(),
++    (step.reminderBody ?? "").trim(),
++    step.sender ?? null,
++    !!step.includeCalendarEvent,
++  ]);
++
++export const dedupeWorkflowSteps = (workflows: Workflow[]): Workflow[] => {
++  const seen = new Set<string>();
++  return workflows.map((workflow) => ({
++    ...workflow,
++    steps: (workflow.steps ?? []).filter((step) => {
++      const key = workflowStepFingerprint(workflow, step);
++      if (seen.has(key)) return false;
++      seen.add(key);
++      return true;
++    }),
++  }));
++};
+diff --git a/packages/features/ee/workflows/lib/reminders/reminderScheduler.ts b/packages/features/ee/workflows/lib/reminders/reminderScheduler.ts
+index 02df5ad..528e0d8 100644
+--- a/packages/features/ee/workflows/lib/reminders/reminderScheduler.ts
++++ b/packages/features/ee/workflows/lib/reminders/reminderScheduler.ts
+@@ -20,6 +20,7 @@ import { prisma } from "@calcom/prisma";
+ import { type SchedulingType, WorkflowActions, WorkflowTriggerEvents } from "@calcom/prisma/enums";
+ import type { CalendarEvent } from "@calcom/types/Calendar";
+ import type { BookingInfo, FormSubmissionData } from "../types";
++import { dedupeWorkflowSteps } from "./dedupeWorkflowSteps";
+ import type { ScheduleTextReminderAction } from "./smsReminderManager";
+ 
+ export type WorkflowContextData =
+@@ -206,7 +207,7 @@ const processWorkflowStep = async (
+ 
+ const _scheduleWorkflowReminders = async (args: ScheduleWorkflowRemindersArgs) => {
+   const {
+-    workflows,
++    workflows: rawWorkflows,
+     smsReminderNumber,
+     calendarEvent: evt,
+     emailAttendeeSendToOverride = "",
+@@ -216,7 +217,8 @@ const _scheduleWorkflowReminders = async (args: ScheduleWorkflowRemindersArgs) =
+     formData,
+     creditCheckFn,
+   } = args;
+-  if (isDryRun || !workflows.length) return;
++  if (isDryRun || !rawWorkflows.length) return;
++  const workflows = dedupeWorkflowSteps(rawWorkflows);
+ 
+   for (const workflow of workflows) {
+     if (workflow.steps.length === 0) continue;
+@@ -264,9 +266,10 @@ export interface SendCancelledRemindersArgs {
+ }
+ 
+ const _sendCancelledReminders = async (args: SendCancelledRemindersArgs) => {
+-  const { smsReminderNumber, evt, workflows, hideBranding, creditCheckFn } = args;
++  const { smsReminderNumber, evt, workflows: rawWorkflows, hideBranding, creditCheckFn } = args;
+ 
+-  if (!workflows.length) return;
++  if (!rawWorkflows.length) return;
++  const workflows = dedupeWorkflowSteps(rawWorkflows);
+ 
+   for (const workflow of workflows) {
+     if (workflow.trigger !== WorkflowTriggerEvents.EVENT_CANCELLED) continue;
+diff --git a/packages/features/ee/workflows/lib/scheduleBookingReminders.ts b/packages/features/ee/workflows/lib/scheduleBookingReminders.ts
+index 048c7d5..caf26a3 100644
+--- a/packages/features/ee/workflows/lib/scheduleBookingReminders.ts
++++ b/packages/features/ee/workflows/lib/scheduleBookingReminders.ts
+@@ -13,6 +13,42 @@ import type { CalEventResponses } from "@calcom/types/Calendar";
+ import type { getBookings } from "./scheduleWorkflowNotifications";
+ import { verifyEmailSender } from "./verifyEmailSender";
+ 
++import prisma from "@calcom/prisma";
++
++/**
++ * levloc: when a workflow is (re)activated, reminders are back-filled for existing bookings. If an
++ * equivalent step from another workflow (e.g. the host's personal copy of a team workflow) already
++ * has a live reminder for the booking, skip it so the attendee doesn't get the same message twice.
++ */
++async function equivalentReminderExists(
++  bookingUid: string,
++  step: Partial<WorkflowStep>,
++  time: number | null,
++  timeUnit: TimeUnit | null,
++  trigger: WorkflowTriggerEvents
++) {
++  if (!step.action || !step.template) return false;
++  const existing = await prisma.workflowReminder.findFirst({
++    where: {
++      bookingUid,
++      OR: [{ cancelled: null }, { cancelled: false }],
++      ...(step.id ? { NOT: { workflowStepId: step.id } } : {}),
++      workflowStep: {
++        action: step.action,
++        template: step.template,
++        sendTo: step.sendTo ?? null,
++        emailSubject: step.emailSubject ?? null,
++        reminderBody: step.reminderBody ?? null,
++        sender: step.sender ?? null,
++        includeCalendarEvent: step.includeCalendarEvent ?? false,
++        workflow: { trigger, time, timeUnit },
++      },
++    },
++    select: { id: true },
++  });
++  return !!existing;
++}
++
+ type UnwrapPromise<T> = T extends Promise<infer U> ? U : T;
+ type Bookings = UnwrapPromise<ReturnType<typeof getBookings>>;
+ 
+@@ -38,6 +74,7 @@ export async function scheduleBookingReminders(
+   //create reminders for all bookings for each workflow step
+   const promiseSteps = workflowSteps.map(async (step) => {
+     const promiseScheduleReminders = bookings.map(async (booking) => {
++      if (await equivalentReminderExists(booking.uid, step, time, timeUnit, trigger)) return;
+       const defaultLocale = "en";
+       const bookingInfo = {
+         uid: booking.uid,
